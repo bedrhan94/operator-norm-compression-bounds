@@ -1,0 +1,4 @@
+dataset,seed,spread_orders,n_ignored_layers,param_frac_ignored,argmax_layer
+cifar10,0,1.2101580938695304,0,0.0,14
+cifar10,1,1.2310903041749308,0,0.0,14
+cifar10,2,1.200457218249954,0,0.0,14

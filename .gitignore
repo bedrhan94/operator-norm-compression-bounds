@@ -46,3 +46,11 @@ paper/
 *hakem*
 *revision*
 *.pdf
+
+# --- manuscript sources (kept out of the public code tree) ---
+*.tex
+*.bbl
+*.bib
+allocation_submission/
+neurocomputing_submission/
+full.txt

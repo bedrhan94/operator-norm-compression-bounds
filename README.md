@@ -1,40 +1,63 @@
-# Operator-Norm Error Propagation for Factor-Quantized Low-Rank Neural Networks
+# Data-Free Layer-Wise Budget Allocation for Low-Rank + Quantized Compression
 
-**Valid but Compositionally-Loose Certificates and Task-Dependent Sensitivity Surrogates**
+**Choosing per-layer rank and bit-width from the weights alone — and measuring where it fails**
 
 ![Python](https://img.shields.io/badge/python-3.12-blue)
 ![PyTorch](https://img.shields.io/badge/PyTorch-CPU%2FCUDA-ee4c2c)
 ![License](https://img.shields.io/badge/license-MIT-green)
 ![tests](https://img.shields.io/badge/tests-12%20passing-brightgreen)
 
-Empirical study (PyTorch / CIFAR-10 & SVHN) of a deterministic **operator-norm upper bound** on the
-output error of neural networks compressed by per-layer **truncated-SVD + factor-wise uniform
-quantization**, and of the practical claims built on it. The math is fixed and proven; this code
-numerically tests it. Every computed quantity maps to a stated result and the implementing function
-cites it (`# Theorem 1`, `# Lemma 2`, `# Eckart-Young`).
+Compressing a network under a memory budget means picking a truncation rank `k_i` and a factor
+bit-width `b_i` for **every** layer. Standard practice ranks layers by measured sensitivity (one
+probe per layer over calibration data) or by Hessian curvature (backward passes). This repository
+implements and evaluates an allocator that needs **neither**.
 
-📊 **Results:** [`results/RESULTS.md`](results/RESULTS.md)
+For layer `i`, the compression error splits in the operator norm into a truncation term
+`σ_{k_i+1}(W_i)` and a factor-quantization term `η_i(k_i, b_i)` — both computable from the weight
+matrix alone. Minimizing `Σ_i (σ_{k_i+1} + η_i)` under the memory cost is a separable
+multiple-choice knapsack, solved by Lagrangian relaxation plus a greedy repair.
 
-## TL;DR — three honest findings
+📊 **Result tables:** [`results/`](results/) — every number below regenerates from these CSVs.
 
-1. **The bound is valid but vacuously loose.** Never violated (0/40 configs, every model, incl.
-   adversarial/OOD) under the exact activation radius — but loose by a median **~6×10⁵** (shallow) to
-   **~1.4×10⁹** (deep). Under the *exact* radius, non-violation follows from the theorem by construction
-   (a consistency check); the substantive result is **tightness**, not validity. The looseness is
-   provably **compositional**: a single operator attains the bound (ρ=1), but ρ decays geometrically with
-   depth (1 → 0.52 → 0.11 → 0.008 for L = 1,2,4,8).
-2. **The induced layer ranking is task-dependent.** The sensitivity surrogate `S_i = Γ_i L_i H_{i-1}`
-   correlates with measured per-layer sensitivity **+0.56 on CIFAR-10 but −0.39 on SVHN**
-   (conv-trunk; sign reproduced across 3 retrainings/dataset). So `S_i` is **not** a task-agnostic
-   importance signal.
-3. **`S_i` adds little to budget allocation.** Raw magnitude-weighted `S_i` allocation *collapses* at
-   depth — but this is a **procedure artefact** of its 9-order magnitude spread. A control shows a
-   **flat-weighted knapsack with no `S_i`** (minimize Σ(σ_{k+1}+η)) already recovers strong allocations
-   (**87% CIFAR / 96% SVHN** at 16% budget). The allocation value lives in the bound's **per-layer error
-   terms**, not the `S_i` coefficient.
+## Findings
 
-**Bottom line:** the theorem is a sound worst-case certificate; its decomposed coefficient `S_i` is not
-a useful, task-agnostic layer-importance signal.
+**1. A probing oracle buys essentially nothing.** An allocator weighted by *measured* per-layer
+sensitivity — the ground-truth signal Hessian- and measurement-based methods estimate — matches the
+data-free objective. Over six independent retrainings per dataset, with the seed as the unit of
+analysis, the mean paired difference (oracle minus data-free) is **+0.015 points on CIFAR-10**
+(95% CI [−0.001, +0.031]) and **−0.007 on SVHN** ([−0.014, −0.000]). The result repeats on
+CIFAR-100 at a looser bound (n = 3 retrainings).
+
+| 16% memory budget | uniform | **data-free (ours)** | oracle (needs probing) |
+|---|---|---|---|
+| CIFAR-10 (VGG-16, 6 seeds) | 16.34 ± 1.73 | **92.47 ± 0.26** | 92.54 ± 0.24 |
+| SVHN (VGG-16, 6 seeds) | 46.16 ± 9.40 | **95.78 ± 0.12** | 95.73 ± 0.13 |
+| CIFAR-100 (VGG-16, 3 seeds) | 4.81 ± 1.68 | **63.05 ± 1.07** | 63.64 ± 0.83 |
+
+Uniform allocation needs ~4.4× more budget to reach the same accuracy.
+
+**2. Magnitude-weighted objectives are fragile.** A faithful HAWQ-V2 objective on the same grid
+collapses at the tightest budget (10.06% on CIFAR-10 against 92.57% for the unweighted sum). The
+Hessian traces span 4.2 orders of magnitude and are *anti-correlated with layer size*, so the
+weighted knapsack starves the layers holding the parameters. Compressing the spread by a log or
+rank transform helps but does not repair it reliably across retrainings.
+
+**3. It fails on channel-pyramid architectures.** On ResNet-20, where one stage holds three
+quarters of the parameters, the unweighted sum cannot see the imbalance: at the 37% budget uniform
+allocation reaches 55.2% against 15.3% for the data-free objective. Above 51% it beats uniform by
+up to 17.9 points, so the failure is confined to tight budgets — but that is the regime that
+matters. Size-weighting repairs ResNet-20 and *damages* all three VGG settings, so no single
+weighting dominated in these experiments.
+
+**4. It buys size, not speed.** The 16%-budget allocation stores 2.80 MB against 59.9 MB of dense
+FP32 weights (21.4×), and the analytic bit count matches the packed payload to within 0.04%. But
+measured wall-clock inference runs at **exactly dense speed** (1.00× on GPU) at that budget and
+slower above it: two factored operators of `k(m+n)` work replace one of `mn`, and the arithmetic
+saved is cancelled by launching more kernels on smaller tensors. This is a storage allocator.
+
+**5. Building the grid is not cheap.** The candidate grid costs 29.4 s for the deep VGG, against
+1.8 s for the oracle's probes and 10.4 s for Hessian traces. The advantage claimed here is
+*availability* — no calibration set is needed — not speed.
 
 ## Install
 
@@ -51,71 +74,99 @@ wheel: `pip install torch torchvision --index-url https://download.pytorch.org/w
 ## Quick check (CPU, seconds — no download, no training)
 
 ```bash
-python -m pytest tests/ -q                  # 12 tests, incl. the bound-validity & Lemma-1 guarantees
+python -m pytest tests/ -q                  # 12 tests
 python experiments/train.py        --smoke  # tiny net + synthetic data
 python experiments/experiment_a.py --smoke  # bound validity
-python experiments/experiment_b.py --smoke  # ranking
 python experiments/experiment_c.py --smoke  # allocation
 ```
 
-`--smoke` uses a tiny net + synthetic data to exercise every code path; the numbers are not meaningful.
+`--smoke` exercises every code path on a tiny net; the numbers are not meaningful.
 
-## Full run (GPU recommended)
+## Reproducing the findings
 
 ```bash
-# Train baselines (downloads CIFAR-10 / SVHN; ~20-40 min each on a modern GPU)
-python experiments/train.py --config configs/model.yaml          # shallow BN VGG (CIFAR-10, ~93.5%)
-python experiments/train.py --config configs/model_sn.yaml       # spectral-norm twin (~88.9%)
-python experiments/train.py --config configs/model_deep.yaml     # deep VGG-16 (CIFAR-10, ~93.3%)
-python experiments/train.py --config configs/svhn.yaml           # deep VGG-16 (SVHN, ~95.9%)
+# 1. Allocation frontier with seed error bars (trains and caches its own checkpoints)
+python experiments/allocation_seeds.py --config configs/experiment_c_dense.yaml \
+       --dataset cifar10 --seeds 0 1 2 3 4 5
+python experiments/allocation_seeds.py --config configs/experiment_c_dense.yaml \
+       --dataset svhn --seeds 0 1 2 3 4 5
+python experiments/paired_analysis.py            # seed-level equivalence test
 
-# Experiments (each writes results/*.csv and figures/*.png; variants use --sn / --deep / --config)
-python experiments/experiment_a.py --config configs/experiment_a.yaml          # A: bound validity
-python experiments/experiment_b.py --config configs/experiment_b.yaml --deep --robust  # B: ranking
-python experiments/experiment_c.py --config configs/experiment_c.yaml --deep          # C: allocation
+# 2. Published baseline and weighting ablations
+python experiments/hessian_baseline.py --deep    # HAWQ-V2 objective on the same grid
+python experiments/ablation_seeds.py --dataset cifar10 --seeds 0 1 2
+python experiments/trace_convergence.py --deep   # is the Hutchinson estimate converged?
 
-# Extra validations and controls
-python experiments/validate.py            --deep   # Lemma 1, tightness regime, OOD/FGSM
-python experiments/seed_robustness.py              # ranking sign across 3 retrainings/dataset
-python experiments/allocator_procedure.py --deep   # flat / rank / log-S_i allocator control
+# 3. Residual architecture
+python experiments/resnet_allocation.py --seeds 0 1 2
+python experiments/resnet_sizefix.py             # does size-weighting repair it?
+python experiments/sizeweight_vgg.py --dataset cifar10 --seeds 0 1 2
+
+# 4. What the budget actually buys
+python experiments/memory_accounting.py --deep   # packed bytes and MAC counts (CPU only)
+python experiments/latency_bench.py --deep --device cuda
+python experiments/allocation_cost.py --deep     # wall-clock cost of allocating
 ```
-
-A/B test error propagation and run without a checkpoint; **C's accuracy requires a trained checkpoint**.
 
 ## Experiments
 
 | Script | Studies |
 |---|---|
-| `experiment_a.py` | **A — bound validity**: sweep `(k_i, b_i)`, compare Theorem-2 bound vs measured `‖z−ẑ‖₂`; report ρ and violation rate under exact vs calibration H. |
-| `experiment_b.py` | **B — ranking**: compress one layer at a time, correlate logit-error increase with `S_i` (Spearman/Kendall; `--robust` sweeps seeds×probes). |
-| `experiment_c.py` | **C — allocation**: Lagrangian knapsack over `(k,b)` under memory budget; uniform / raw-`S_i` / empirical-oracle curves. |
-| `validate.py` | Lemma-1 recurrence, tightness regime (ρ→1, compositional decay), OOD/FGSM robustness. |
-| `seed_robustness.py` | Retrains 3 seeds/dataset to test whether the ranking sign is a dataset-level effect. |
-| `allocator_procedure.py` | Control: `flat (w_i=1)` / `rank-S_i` / `log-S_i` allocators — isolates whether `S_i` adds value over the bound's error terms. |
+| `allocation_seeds.py` | Allocation frontier over independently retrained models; the headline comparison. |
+| `paired_analysis.py` | Seed-level paired test of the oracle-vs-data-free null claim. |
+| `ablation_seeds.py` | Every weighting (raw / log / rank `S_i`, Hessian variants, oracle) on the same seeds. |
+| `hessian_baseline.py` | Faithful HAWQ-V2 objective plus trace weightings on the same grid and solver. |
+| `trace_convergence.py` | Whether the Hutchinson trace estimate has converged enough to be a fair baseline. |
+| `resnet_allocation.py` | Runs the allocator on ResNet-20, driving it off the module tree (no chain assumption). |
+| `resnet_sizefix.py`, `sizeweight_vgg.py` | Size- and sqrt-weighted variants on ResNet and on all three VGG settings. |
+| `memory_accounting.py` | Packed payload vs analytic bit count, and factorized vs dense MAC counts. |
+| `latency_bench.py` | Wall-clock latency of the real factorized network (GPU and CPU). |
+| `allocation_cost.py` | Wall-clock cost of building the candidate grid vs the data-driven alternatives. |
+| `allocation_overlap.py` | How many layers the two objectives actually assign differently. |
+| `knapsack_repair.py` | Greedy repair for the Lagrangian solution (see below). |
+| `experiment_a/b/c.py`, `validate.py`, `seed_robustness.py` | The underlying bound: validity, tightness, ranking. |
 
-## Key implementation choices (theory ↔ code)
+## Two implementation details that changed conclusions
 
-* **VGG-style, no skip connections** — keeps the network a strict feed-forward chain so Lemma 1 holds.
-* **BatchNorm folded into the preceding conv**, so every `φ_i` (ReLU / pool / flatten) is 1-Lipschitz
-  ⇒ `L_i = 1`; the folded bias is shared between both nets and never quantized.
-* **All rigorous bound terms are operator norms.** A k×k conv's operator norm ≠ its reshaped-matrix
-  2-norm, so the truncation `‖W_i−W_{i,k}‖_op` and quant `‖W_{i,k}−Ŵ_i‖_op` terms are computed by
-  power-iterating the *difference operators*, the adjoint obtained exactly via an autograd
-  vector–Jacobian product. This makes Theorem 2 rigorous for convolutions, not just linear layers.
-* **Exact radius** = empirical max of `‖ĥ_{i-1}(x)‖₂` over the evaluated set (not an analytic supremum);
-  a calibration radius on a disjoint set is also reported, and violations under it are logged, never hidden.
+**Greedy repair.** Sweeping the Lagrange multiplier over a fixed grid reaches only a discrete set of
+allocations, and the best one below a budget can spend as little as **54%** of it. Under-spending
+produced erratic, weighting-dependent collapses that looked like properties of the weighting and
+were not. `knapsack_repair.py` adds the standard repair — spend leftover budget on the best
+objective-reduction per unit cost — applied identically to every weighting. All reported numbers
+use it; results produced before it are not comparable.
+
+**Norms.** A k×k convolution's operator norm is not the 2-norm of its reshaped weight matrix. The
+bound-characterisation experiments power-iterate the difference *operators* (adjoint via an autograd
+vector–Jacobian product). The allocator uses the cheaper reshaped-matrix norm; on these models both
+select the same allocation at every budget tested, which is an empirical justification, not a
+theoretical one.
+
+## Key modelling choices
+
+* **VGG-style, no skip connections** for the bound experiments — keeps the network a strict
+  feed-forward chain. The allocator itself has no such requirement and runs on ResNet-20.
+* **BatchNorm folded into the preceding conv**, so every `φ_i` is 1-Lipschitz (`L_i = 1`); the folded
+  bias is shared between both networks and never quantized.
+* **Weight-only quantization** (W2–W8/A32). Activations stay FP32; every weight layer is compressed,
+  none held out at higher precision.
+* **Exact radius** = empirical max of `‖ĥ_{i-1}(x)‖₂` over the evaluated set, not an analytic
+  supremum. Under it, non-violation follows from the theorem by construction — the zero-violation
+  result is an implementation check, not evidence for the bound.
 
 ## Repository layout
 
 ```
 src/          models, spectral, compress, bounds, data, utils, viz   (the library)
-experiments/  train.py, experiment_a/b/c.py, validate.py, seed_robustness.py, allocator_procedure.py
-configs/      model*.yaml, experiment_*.yaml, svhn.yaml
+experiments/  allocation + ablation + accounting scripts (see table above)
+configs/      model*.yaml, experiment_*.yaml, svhn.yaml, experiment_c_dense.yaml
 tests/        test_spectral.py, test_compress.py, test_bounds.py   (12 passing)
-results/      *.csv + RESULTS.md          figures/  *.png   (generated, git-ignored)
+results/      *.csv + RESULTS.md
+paper/        figure generation from the result CSVs
 ```
-Model checkpoints (`checkpoints/`) and dataset downloads (`data/`) are git-ignored; regenerate them with
-`experiments/train.py`.
+
+Model checkpoints (`checkpoints/`) and dataset downloads (`data/`) are git-ignored — CIFAR-10,
+CIFAR-100 and SVHN are fetched by `torchvision` on first run, and checkpoints regenerate from
+`experiments/train.py` and `experiments/allocation_seeds.py`.
 
 ## Citing
 

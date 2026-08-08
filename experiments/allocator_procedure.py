@@ -1,4 +1,4 @@
-"""Ranking-vs-procedure test for the depth allocation collapse (referee #6).
+"""Ranking-vs-procedure test for the depth allocation collapse.
 
 Raw S_i-guided allocation collapses at depth because S_i spans ~9 orders of magnitude, so the
 budget piles onto layer 0. Is the failure in S_i's *ranking* or in the *procedure* (minimizing a
@@ -21,6 +21,7 @@ from torch.utils.data import DataLoader, Subset
 
 from common import (apply_variant, device_from, get_analysis_model, get_datasets,
                     load_experiment_config, pic_from, variant_suffix, write_csv)
+from knapsack_repair import best_under_budget_repaired
 from experiment_c import (best_under_budget, empirical_layer_weights, evaluate_allocation,
                           guided_frontier, layer_candidate_grid, uniform_candidates)
 from src.bounds import calibrate_H, compute_sensitivities
@@ -55,23 +56,33 @@ def run(cfg, smoke):
     # Weight schemes that use only S_i's ORDERING (bounded spread):
     rank_S = rankdata(S)                      # 1..L, preserves order
     log_S = np.log(np.maximum(S, 1e-30))      # compresses 9-order spread, preserves order
-    flat = np.ones_like(S)                    # CONTROL: knapsack with no S_i (min sum(sigma+eta))
+    # Only S's SHAPE is used here, never its values: the flat objective is
+    # min sum_i (sigma_{k+1} + eta^fac), computed by compress_layer() from the weight
+    # tensor alone. calib_x / calibrate_H / empirical_layer_weights above feed the OTHER
+    # schemes (they are all compared in one run); a deployment-only run of the flat
+    # allocator needs no calibration data, no gradients and no per-layer probing.
+    flat = np.ones_like(S)                    # data-free knapsack: min sum(sigma+eta), no S_i
     schemes = {"uniform": None, "flat": flat, "raw_S": S, "rank_S": rank_S, "log_S": log_S,
                "empirical": emp}
 
-    fronts = {}
+    fronts, grids = {}, {}
     for name, w in schemes.items():
         if name == "uniform":
             fronts[name] = uniform_candidates(model, S, rank_fracs, b_choices)
         else:
-            fronts[name] = guided_frontier(layer_candidate_grid(model, list(w), rank_fracs, b_choices))
+            grids[name] = layer_candidate_grid(model, list(w), rank_fracs, b_choices)
+            fronts[name] = guided_frontier(grids[name])
 
     cost_min = min(p[0] for p in fronts["uniform"]); cost_max = max(p[0] for p in fronts["uniform"])
     budgets = np.linspace(cost_min, cost_max, n_budgets)
 
     rows, accs = [], {k: [] for k in schemes}
     for B in budgets:
-        picks = {k: best_under_budget(fronts[k], B) for k in schemes}
+        # Greedy repair (knapsack_repair.py), applied identically to every guided scheme so
+        # the weighting comparison is not confounded by budget under-spend.
+        picks = {k: (best_under_budget_repaired(fronts[k], grids[k], B) if k in grids
+                     else best_under_budget(fronts[k], B))
+                 for k in schemes}
         if any(v is None for v in picks.values()):
             continue
         row = {"budget": float(B)}

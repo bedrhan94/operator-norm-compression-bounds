@@ -62,6 +62,13 @@ def get_datasets(root: str = "./data", synthetic: bool = False, download: bool =
                                                  transform=_transforms(True, CIFAR10_MEAN, CIFAR10_STD))
             test = torchvision.datasets.CIFAR10(root=root, train=False, download=download,
                                                 transform=_transforms(False, CIFAR10_MEAN, CIFAR10_STD))
+        elif ds == "cifar100":
+            # Same statistics and augmentation as CIFAR-10; 100 classes. Used to test whether
+            # the allocator's behaviour is specific to the 10-class tasks.
+            train = torchvision.datasets.CIFAR100(root=root, train=True, download=download,
+                                                  transform=_transforms(True, CIFAR10_MEAN, CIFAR10_STD))
+            test = torchvision.datasets.CIFAR100(root=root, train=False, download=download,
+                                                 transform=_transforms(False, CIFAR10_MEAN, CIFAR10_STD))
         elif ds == "svhn":
             # SVHN: no horizontal flip (digits); light crop aug only.
             train = torchvision.datasets.SVHN(root=root, split="train", download=download,
@@ -69,7 +76,8 @@ def get_datasets(root: str = "./data", synthetic: bool = False, download: bool =
             test = torchvision.datasets.SVHN(root=root, split="test", download=download,
                                              transform=_transforms(False, SVHN_MEAN, SVHN_STD))
         else:
-            raise ValueError(f"unknown dataset {dataset!r} (use 'cifar10' or 'svhn')")
+            raise ValueError(
+                f"unknown dataset {dataset!r} (use 'cifar10', 'cifar100' or 'svhn')")
         return train, test
     except Exception as exc:  # pragma: no cover - environment dependent
         print(f"[data] {dataset} unavailable ({exc}); falling back to synthetic data.")

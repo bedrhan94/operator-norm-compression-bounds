@@ -1,0 +1,5 @@
+method,seconds,needs_data
+"ours (candidate grid, weights only)",29.358137300005183,no
+oracle (L per-layer probes),1.765570200048387,yes
+S_i (radii + power iteration),0.5695148999802768,yes
+Hessian traces (Hutchinson),10.390291400020942,yes
